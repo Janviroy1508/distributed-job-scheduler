@@ -1,0 +1,233 @@
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+/// Organization represents a tenant structure in the distributed scheduler.
+model Organization {
+  id        String    @id @default(uuid()) @db.Uuid
+  name      String
+  users     User[]
+  projects  Project[]
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+
+  @@map("organizations")
+}
+
+/// User details for authentication, authorization, and dashboard login.
+model User {
+  id             String       @id @default(uuid()) @db.Uuid
+  email          String       @unique
+  passwordHash   String       @map("password_hash")
+  firstName      String       @map("first_name")
+  lastName       String       @map("last_name")
+  role           String       @default("MEMBER") // ADMIN, MEMBER
+  organizationId String       @map("organization_id") @db.Uuid
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  createdAt      DateTime     @default(now()) @map("created_at")
+  updatedAt      DateTime     @updatedAt @map("updated_at")
+
+  @@map("users")
+}
+
+/// Project grouping containing specific job queues, recurring templates, and metrics.
+model Project {
+  id             String         @id @default(uuid()) @db.Uuid
+  name           String
+  organizationId String         @map("organization_id") @db.Uuid
+  organization   Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  queues         Queue[]
+  scheduledJobs  ScheduledJob[]
+  batches        Batch[]
+  createdAt      DateTime       @default(now()) @map("created_at")
+  updatedAt      DateTime       @updatedAt @map("updated_at")
+
+  @@map("projects")
+}
+
+/// RetryPolicy defines backoff rules for failing jobs linked to queues or jobs.
+model RetryPolicy {
+  id           String   @id @default(uuid()) @db.Uuid
+  name         String
+  strategy     String   // FIXED, LINEAR, EXPONENTIAL
+  baseDelayMs  Int      @map("base_delay_ms")
+  maxDelayMs   Int      @map("max_delay_ms")
+  factor       Float    @default(2.0)
+  queues       Queue[]
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  @@map("retry_policies")
+}
+
+/// Queue owns a set of jobs, defining priority execution rules, concurrency constraints, and states.
+model Queue {
+  id               String            @id @default(uuid()) @db.Uuid
+  name             String
+  projectId        String            @map("project_id") @db.Uuid
+  project          Project           @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  priority         Int               @default(1)
+  concurrencyLimit Int               @default(5) @map("concurrency_limit")
+  isPaused         Boolean           @default(false) @map("is_paused")
+  retryPolicyId    String            @map("retry_policy_id") @db.Uuid
+  retryPolicy      RetryPolicy       @relation(fields: [retryPolicyId], references: [id])
+  jobs             Job[]
+  scheduledJobs    ScheduledJob[]
+  createdAt        DateTime          @default(now()) @map("created_at")
+  updatedAt        DateTime          @updatedAt @map("updated_at")
+
+  @@unique([projectId, name])
+  @@map("queues")
+}
+
+/// Batch coordinates groups of jobs executed together, tracking progress.
+model Batch {
+  id            String   @id @default(uuid()) @db.Uuid
+  name          String
+  projectId     String   @map("project_id") @db.Uuid
+  project       Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  status        String   @default("PENDING") // PENDING, RUNNING, COMPLETED, FAILED
+  totalJobs     Int      @default(0) @map("total_jobs")
+  completedJobs Int      @default(0) @map("completed_jobs")
+  failedJobs    Int      @default(0) @map("failed_jobs")
+  jobs          Job[]
+  createdAt     DateTime @default(now()) @map("created_at")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+
+  @@map("batches")
+}
+
+/// Job represents a scheduled, running, or completed task execution instance.
+model Job {
+  id                String             @id @default(uuid()) @db.Uuid
+  queueId           String             @map("queue_id") @db.Uuid
+  queue             Queue              @relation(fields: [queueId], references: [id], onDelete: Cascade)
+  batchId           String?            @map("batch_id") @db.Uuid
+  batch             Batch?             @relation(fields: [batchId], references: [id], onDelete: SetNull)
+  status            String             @default("QUEUED") // QUEUED, SCHEDULED, CLAIMED, RUNNING, COMPLETED, FAILED, CANCELLED
+  payload           Json
+  priority          Int                @default(1)
+  runAt             DateTime           @default(now()) @map("run_at")
+  attemptsCount     Int                @default(0) @map("attempts_count")
+  maxAttempts       Int                @default(3) @map("max_attempts")
+  claimedByWorkerId String?            @map("claimed_by_worker_id") @db.Uuid
+  claimedByWorker   Worker?            @relation("WorkerJobs", fields: [claimedByWorkerId], references: [id], onDelete: SetNull)
+  claimedAt         DateTime?          @map("claimed_at")
+  lastHeartbeatAt   DateTime?          @map("last_heartbeat_at")
+  completedAt       DateTime?          @map("completed_at")
+  failedAt          DateTime?          @map("failed_at")
+  executions        JobExecution[]
+  deadLetterEntries DeadLetterQueue[]
+  createdAt         DateTime           @default(now()) @map("created_at")
+  updatedAt         DateTime           @updatedAt @map("updated_at")
+
+  @@index([status, runAt, queueId, priority])
+  @@index([queueId, status])
+  @@map("jobs")
+}
+
+/// JobExecution documents history and latency stats for each job run attempt.
+model JobExecution {
+  id            String    @id @default(uuid()) @db.Uuid
+  jobId         String    @map("job_id") @db.Uuid
+  job           Job       @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  workerId      String    @map("worker_id") @db.Uuid
+  worker        Worker    @relation(fields: [workerId], references: [id], onDelete: Cascade)
+  attemptNumber Int       @map("attempt_number")
+  status        String    // SUCCESS, FAILURE
+  errorMessage  String?   @map("error_message")
+  durationMs    Int?      @map("duration_ms")
+  startedAt     DateTime  @default(now()) @map("started_at")
+  finishedAt    DateTime? @map("finished_at")
+  logs          JobLog[]
+
+  @@index([jobId])
+  @@map("job_executions")
+}
+
+/// Worker represents a physical runner machine polling the database.
+model Worker {
+  id               String            @id @default(uuid()) @db.Uuid
+  name             String
+  status           String            @default("ACTIVE") // ACTIVE, INACTIVE
+  concurrencyLimit Int               @default(10) @map("concurrency_limit")
+  lastSeenAt       DateTime          @default(now()) @map("last_seen_at")
+  claimedJobs      Job[]             @relation("WorkerJobs")
+  executions       JobExecution[]
+  heartbeats       WorkerHeartbeat[]
+  createdAt        DateTime          @default(now()) @map("created_at")
+  updatedAt        DateTime          @updatedAt @map("updated_at")
+
+  @@index([lastSeenAt, status])
+  @@map("workers")
+}
+
+/// WorkerHeartbeat records historical diagnostic events sent by running workers.
+model WorkerHeartbeat {
+  id               String   @id @default(uuid()) @db.Uuid
+  workerId         String   @map("worker_id") @db.Uuid
+  worker           Worker   @relation(fields: [workerId], references: [id], onDelete: Cascade)
+  timestamp        DateTime @default(now())
+  cpuUsagePercent  Float?   @map("cpu_usage_percent")
+  memoryUsageBytes BigInt?  @map("memory_usage_bytes")
+  activeJobsCount  Int      @default(0) @map("active_jobs_count")
+
+  @@index([workerId, timestamp])
+  @@map("worker_heartbeats")
+}
+
+/// JobLog logs specific console or warning messages output by the job's payload code execution.
+model JobLog {
+  id             String       @id @default(uuid()) @db.Uuid
+  jobExecutionId String       @map("job_execution_id") @db.Uuid
+  jobExecution   JobExecution @relation(fields: [jobExecutionId], references: [id], onDelete: Cascade)
+  level          String       @default("INFO") // INFO, WARN, ERROR
+  message        String
+  timestamp      DateTime     @default(now())
+
+  @@index([jobExecutionId])
+  @@map("job_logs")
+}
+
+/// ScheduledJob acts as a template for generating cron (recurring) jobs.
+model ScheduledJob {
+  id             String    @id @default(uuid()) @db.Uuid
+  name           String
+  projectId      String    @map("project_id") @db.Uuid
+  project        Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  queueId        String    @map("queue_id") @db.Uuid
+  queue          Queue     @relation(fields: [queueId], references: [id])
+  cronExpression String    @map("cron_expression")
+  payload        Json
+  maxAttempts    Int       @default(3) @map("max_attempts")
+  isActive       Boolean   @default(true) @map("is_active")
+  lastRunAt      DateTime? @map("last_run_at")
+  nextRunAt      DateTime? @map("next_run_at")
+  createdAt      DateTime  @default(now()) @map("created_at")
+  updatedAt      DateTime  @updatedAt @map("updated_at")
+
+  @@map("scheduled_jobs")
+}
+
+/// DeadLetterQueue houses jobs which failed continuously and exceeded maximum retry limits.
+model DeadLetterQueue {
+  id               String    @id @default(uuid()) @db.Uuid
+  jobId            String    @unique @map("job_id") @db.Uuid
+  job              Job       @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  queueId          String    @map("queue_id") @db.Uuid
+  failedAt         DateTime  @default(now()) @map("failed_at")
+  errorMessage     String    @map("error_message")
+  attemptsCount    Int       @map("attempts_count")
+  payload          Json
+  status           String    @default("PENDING") // PENDING, RESOLVED
+  resolvedAt       DateTime? @map("resolved_at")
+  resolutionReason String?   @map("resolution_reason")
+
+  @@index([queueId, status])
+  @@map("dead_letter_queue")
+}
